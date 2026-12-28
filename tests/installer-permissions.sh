@@ -29,6 +29,9 @@ for script in install/overtls-install*.sh; do
             grep -q 'signed-by=/usr/share/keyrings/nginx-overtls-archive-keyring.gpg' "$script"
             grep -q 'http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)' "$script"
             grep -q 'apt-get update -y' "$script"
+            grep -q 'write_file_atomically' "$script"
+            grep -q 'write_keyring_atomically' "$script"
+            ! rg -n 'cat>/etc/yum\.repos\.d/nginx\.repo|cat >/etc/apt/sources\.list\.d/nginx-overtls\.list|gpg --batch --yes --dearmor --output "\$nginx_keyring"' "$script"
             ;;
     esac
     case "$script" in

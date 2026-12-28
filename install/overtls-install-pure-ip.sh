@@ -87,6 +87,34 @@ function random_string_gen() {
 # Reverse proxy entry point.
 export reverse_proxy_location=$(random_string_gen 20)
 
+function write_file_atomically() (
+    local target="${1}"
+    local mode="${2}"
+    local dir tmp
+    dir=$(dirname "$target") || exit 1
+    install -d -o root -g root -m 0755 "$dir" || exit 1
+    [[ ! -L "$target" ]] || exit 1
+    tmp=$(mktemp "$dir/.overtls.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cat > "$tmp" || exit 1
+    chown root:root "$tmp" && chmod "$mode" "$tmp" || exit 1
+    mv -fT -- "$tmp" "$target" || exit 1
+)
+
+function write_keyring_atomically() (
+    local source="${1}"
+    local target="${2}"
+    local dir tmp
+    dir=$(dirname "$target") || exit 1
+    install -d -o root -g root -m 0755 "$dir" || exit 1
+    [[ ! -L "$target" ]] || exit 1
+    tmp=$(mktemp "$dir/.nginx-keyring.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    gpg --batch --yes --dearmor --output "$tmp" "$source" || exit 1
+    chown root:root "$tmp" && chmod 0644 "$tmp" || exit 1
+    mv -fT -- "$tmp" "$target" || exit 1
+)
+
 function check_root_account() {
     if [ `id -u` == 0 ]; then
         echo -e "${OK} ${GreenBG} Current account is the root user, enter the installation process ${Font} "
@@ -119,14 +147,14 @@ function check_system() {
             echo "Nginx signing key verification failed; refusing the CentOS repository." >&2
             exit 1
         fi
-        install -o root -g root -m 0644 "$nginx_key_tmp" "$nginx_key_file" || {
+        cat "$nginx_key_tmp" | write_file_atomically "$nginx_key_file" 0644 || {
             rm -f -- "$nginx_key_tmp"
             exit 1
         }
         rm -f -- "$nginx_key_tmp"
         rpm --import "$nginx_key_file" || exit 1
         ## Centos can also be installed by adding epel repositories, no changes are made currently
-        cat>/etc/yum.repos.d/nginx.repo<<EOF
+        write_file_atomically /etc/yum.repos.d/nginx.repo 0644 <<EOF || exit 1
 [nginx]
 name=nginx repo
 baseurl=https://nginx.org/packages/mainline/centos/7/\$basearch/
@@ -149,14 +177,13 @@ EOF
         nginx_keyring="/usr/share/keyrings/nginx-overtls-archive-keyring.gpg"
         if ! wget -qO "$nginx_key_tmp" https://nginx.org/keys/nginx_signing.key ||
             ! printf '%s  %s\n' "55385da31d198fa6a5012d40ae98ecb272a6c4e8fffffba94719ffd3e87de37a" "$nginx_key_tmp" | sha256sum --check --status ||
-            ! gpg --batch --yes --dearmor --output "$nginx_keyring" "$nginx_key_tmp"; then
+            ! write_keyring_atomically "$nginx_key_tmp" "$nginx_keyring"; then
             rm -f -- "$nginx_key_tmp"
             echo "Nginx signing key verification failed; refusing the APT repository." >&2
             exit 1
         fi
-        chown root:root "$nginx_keyring" && chmod 0644 "$nginx_keyring" || exit 1
         rm -f -- "$nginx_key_tmp"
-        cat >/etc/apt/sources.list.d/nginx-overtls.list <<EOF
+        write_file_atomically /etc/apt/sources.list.d/nginx-overtls.list 0644 <<EOF || exit 1
 deb [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/debian/ ${VERSION} nginx
 deb-src [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/debian/ ${VERSION} nginx
 EOF
@@ -173,14 +200,13 @@ EOF
         nginx_keyring="/usr/share/keyrings/nginx-overtls-archive-keyring.gpg"
         if ! wget -qO "$nginx_key_tmp" https://nginx.org/keys/nginx_signing.key ||
             ! printf '%s  %s\n' "55385da31d198fa6a5012d40ae98ecb272a6c4e8fffffba94719ffd3e87de37a" "$nginx_key_tmp" | sha256sum --check --status ||
-            ! gpg --batch --yes --dearmor --output "$nginx_keyring" "$nginx_key_tmp"; then
+            ! write_keyring_atomically "$nginx_key_tmp" "$nginx_keyring"; then
             rm -f -- "$nginx_key_tmp"
             echo "Nginx signing key verification failed; refusing the APT repository." >&2
             exit 1
         fi
-        chown root:root "$nginx_keyring" && chmod 0644 "$nginx_keyring" || exit 1
         rm -f -- "$nginx_key_tmp"
-        cat >/etc/apt/sources.list.d/nginx-overtls.list <<EOF
+        write_file_atomically /etc/apt/sources.list.d/nginx-overtls.list 0644 <<EOF || exit 1
 deb [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx
 deb-src [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx
 EOF

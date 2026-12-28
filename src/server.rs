@@ -18,7 +18,6 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use socks5_impl::Address;
 use std::{
     collections::HashSet,
-    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
