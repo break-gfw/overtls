@@ -18,6 +18,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use socks5_impl::Address;
 use std::{
     collections::HashSet,
+    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
@@ -51,8 +52,6 @@ pub async fn run_server(config: &Config, exiting_flag: crate::CancellationToken)
     crate::ensure_rustls_crypto_provider()?;
 
     log::info!("starting {} {} server...", clap::crate_name!(), crate::cmdopt::version_info());
-    log::trace!("with following settings:");
-    log::trace!("{}", serde_json::to_string_pretty(config)?);
 
     let server = config.server.as_ref().ok_or("No server settings")?;
     let h = server.listen_host.clone();

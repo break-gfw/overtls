@@ -486,7 +486,8 @@ function caddy_web_server_config() {
 ${web_svr_domain}:${web_svr_listen_port} {
     tls s@gmail.com
     encode gzip
-    reverse_proxy /${reverse_proxy_location}/* ${web_svr_reverse_proxy_host}:${web_svr_reverse_proxy_port}
+    @overtls_tunnel path /${reverse_proxy_location}/
+    reverse_proxy @overtls_tunnel ${web_svr_reverse_proxy_host}:${web_svr_reverse_proxy_port}
     reverse_proxy ${selected_site} {
         trusted_proxies 0.0.0.0/0
         header_up Host {upstream_hostport}

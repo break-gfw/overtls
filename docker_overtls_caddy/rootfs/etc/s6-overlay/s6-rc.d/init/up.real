@@ -26,12 +26,15 @@ EOF
     TUNNEL_PATH_STRING="$TUNNEL_PATH"
     OLD_IFS="$IFS"
     IFS=','
+    tunnel_index=0
     for path in $TUNNEL_PATH; do  
         path="${path#"${path%%[![:space:]]*}"}"  
         path="${path%"${path##*[![:space:]]}"}"  
         cat >> /etc/caddy/Caddyfile <<EOF
-        reverse_proxy ${path} $OVERTLS_HOST:$OVERTLS_PORT
+        @overtls_tunnel_${tunnel_index} path ${path}
+        reverse_proxy @overtls_tunnel_${tunnel_index} $OVERTLS_HOST:$OVERTLS_PORT
 EOF
+        tunnel_index=$((tunnel_index + 1))
     done
     IFS="$OLD_IFS"
     cat >> /etc/caddy/Caddyfile <<EOF

@@ -167,23 +167,43 @@ EOF
     elif [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
         echo -e "${OK} ${GreenBG} Current system is Debian ${VERSION_ID} ${VERSION} ${Font} "
         INSTALL_CMD="apt"
-        ## Add nginx apt source
-        if [ ! -f nginx_signing.key ]; then
-            echo "deb https://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
-            echo "deb-src https://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
-            wget -nc https://nginx.org/keys/nginx_signing.key
-            apt-key add nginx_signing.key
+        apt-get update -y >/dev/null && apt-get install -y gnupg ca-certificates >/dev/null || exit 1
+        local nginx_key_tmp nginx_keyring
+        nginx_key_tmp=$(mktemp /tmp/overtls-nginx-key.XXXXXX) || exit 1
+        nginx_keyring="/usr/share/keyrings/nginx-overtls-archive-keyring.gpg"
+        if ! wget -qO "$nginx_key_tmp" https://nginx.org/keys/nginx_signing.key ||
+            ! printf '%s  %s\n' "55385da31d198fa6a5012d40ae98ecb272a6c4e8fffffba94719ffd3e87de37a" "$nginx_key_tmp" | sha256sum --check --status ||
+            ! gpg --batch --yes --dearmor --output "$nginx_keyring" "$nginx_key_tmp"; then
+            rm -f -- "$nginx_key_tmp"
+            echo "Nginx signing key verification failed; refusing the APT repository." >&2
+            exit 1
         fi
+        chown root:root "$nginx_keyring" && chmod 0644 "$nginx_keyring" || exit 1
+        rm -f -- "$nginx_key_tmp"
+        cat >/etc/apt/sources.list.d/nginx-overtls.list <<EOF
+deb [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/debian/ ${VERSION} nginx
+deb-src [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/debian/ ${VERSION} nginx
+EOF
     elif [[ "${ID}" == "ubuntu" && `echo "${VERSION_ID}" | cut -d '.' -f1` -ge 16 ]]; then
         echo -e "${OK} ${GreenBG} Current system is Ubuntu ${VERSION_ID} ${VERSION_CODENAME} ${Font} "
         INSTALL_CMD="apt"
-        ## Add nginx apt source
-        if [ ! -f nginx_signing.key ]; then
-            echo "deb https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
-            echo "deb-src https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
-            wget -nc https://nginx.org/keys/nginx_signing.key
-            apt-key add nginx_signing.key
+        apt-get update -y >/dev/null && apt-get install -y gnupg ca-certificates >/dev/null || exit 1
+        local nginx_key_tmp nginx_keyring
+        nginx_key_tmp=$(mktemp /tmp/overtls-nginx-key.XXXXXX) || exit 1
+        nginx_keyring="/usr/share/keyrings/nginx-overtls-archive-keyring.gpg"
+        if ! wget -qO "$nginx_key_tmp" https://nginx.org/keys/nginx_signing.key ||
+            ! printf '%s  %s\n' "55385da31d198fa6a5012d40ae98ecb272a6c4e8fffffba94719ffd3e87de37a" "$nginx_key_tmp" | sha256sum --check --status ||
+            ! gpg --batch --yes --dearmor --output "$nginx_keyring" "$nginx_key_tmp"; then
+            rm -f -- "$nginx_key_tmp"
+            echo "Nginx signing key verification failed; refusing the APT repository." >&2
+            exit 1
         fi
+        chown root:root "$nginx_keyring" && chmod 0644 "$nginx_keyring" || exit 1
+        rm -f -- "$nginx_key_tmp"
+        cat >/etc/apt/sources.list.d/nginx-overtls.list <<EOF
+deb [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx
+deb-src [signed-by=$nginx_keyring] https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx
+EOF
     elif [[ "${ID}" == "linuxmint" ]]; then
         INSTALL_CMD="apt"
     else

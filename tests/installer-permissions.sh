@@ -25,6 +25,17 @@ for script in install/overtls-install*.sh; do
             grep -q 'rpm --import "$nginx_key_file"' "$script"
             grep -q 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-nginx-overtls' "$script"
             ! grep -q 'gpgcheck=0' "$script"
+            ! grep -q 'apt-key add' "$script"
+            grep -q 'signed-by=/usr/share/keyrings/nginx-overtls-archive-keyring.gpg' "$script"
+            ;;
+    esac
+    case "$script" in
+        *overtls-install.sh|*overtls-install-musl.sh)
+            grep -q 'location = /${reverse_proxy_location}/' "$script"
+            ;;
+        *overtls-install-caddy.sh)
+            grep -q '@overtls_tunnel path /${reverse_proxy_location}/' "$script"
+            grep -q 'reverse_proxy @overtls_tunnel' "$script"
             ;;
     esac
     source <(sed -n '/^function write_overtls_config_file()/,/^)/p' "$script")
