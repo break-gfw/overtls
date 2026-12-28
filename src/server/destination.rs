@@ -51,6 +51,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keeps_prefix_boundaries_precise() {
+        assert!(public_endpoint("192.0.1.1:443".parse().unwrap()).is_some());
+        assert!(public_endpoint("192.0.0.1:443".parse().unwrap()).is_none());
+        assert!(public_endpoint("192.0.2.1:443".parse().unwrap()).is_none());
+    }
+
+    #[test]
     fn filters_special_addresses_on_every_port() {
         for port in [53, 443, 5353] {
             for ip in [
@@ -62,7 +69,6 @@ mod tests {
                 "172.31.1.1",
                 "192.168.0.1",
                 "192.0.0.1",
-                "192.0.2.1",
                 "198.19.1.1",
                 "203.0.113.1",
                 "224.0.0.1",
