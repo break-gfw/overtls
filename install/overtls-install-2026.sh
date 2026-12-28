@@ -232,11 +232,18 @@ function download_n_install_overtls_server_bin() {
     echo "${local_target_bin_path}"
 }
 
-function write_overtls_config_file() {
+function write_overtls_config_file() (
+    umask 077
     local local_cfg_file_path="${1}"
-    local dir_path="$(dirname "${local_cfg_file_path}")"
-    mkdir -p "${dir_path}"
-    rm -rf "${local_cfg_file_path}"
+    local dir_path tmp
+    dir_path=$(dirname "$local_cfg_file_path") || exit 1
+    [[ ! -L "$dir_path" ]] || exit 1
+    install -d -o root -g root -m 0700 "$dir_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$dir_path") == 0:0:700 ]] || exit 1
+
+    # Stage in the destination directory so replacement is atomic.
+    tmp=$(mktemp "$dir_path/.config.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
 
     local hostname=$(echo $HOSTNAME)
     local short_hostname=${hostname:0:4}
@@ -246,7 +253,7 @@ function write_overtls_config_file() {
     local pure_ip_cert_file="${letsencrypt_cert_file}"
     local pure_ip_key_file="${letsencrypt_key_file}"
 
-    cat > ${local_cfg_file_path} <<EOF
+    cat > "$tmp" <<EOF || exit 1
 {
     "remarks": "${remarks}",
     "tunnel_path": "/${reverse_proxy_location}/",
@@ -256,7 +263,7 @@ function write_overtls_config_file() {
 EOF
 
     if [[ "${use_sspanel}" == "true" ]]; then
-        cat >> ${local_cfg_file_path} <<EOF
+        cat >> "$tmp" <<EOF || exit 1
         "panel_sync": {
             "node_id": ${sspanel_node_id},
             "update_interval_secs": 10,
@@ -266,7 +273,7 @@ EOF
 EOF
     fi
 
-    cat >> ${local_cfg_file_path} <<EOF
+    cat >> "$tmp" <<EOF || exit 1
         "certfile": "${pure_ip_cert_file}",
         "keyfile": "${pure_ip_key_file}",
         "forward_addr": "http://127.0.0.1:80",
@@ -283,8 +290,11 @@ EOF
 }
 EOF
 
-    echo "${local_cfg_file_path}"
-}
+    chown root:root "$tmp" && chmod 0600 "$tmp" || exit 1
+    mv -fT -- "$tmp" "$local_cfg_file_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$local_cfg_file_path") == 0:0:600 ]] || exit 1
+    echo "$local_cfg_file_path"
+)
 
 function check_install_systemd_svc_params() {
     local role="${1}"
@@ -390,7 +400,9 @@ function do_uninstall_service_action() {
 
     systemctl disable ${service_name}.service
 
-    rm -rf ${config_file_path}
+    if [[ "${1:-}" != keep-config ]]; then
+        rm -f -- "$config_file_path"
+    fi
     rm -rf ${target_bin_path}
     rm -rf ${service_unit_file}
 
@@ -515,14 +527,18 @@ function install_overtls_remote_server() {
     dependency_install
     collect_overtls_server_info
 
-    do_uninstall_service_action
+    do_uninstall_service_action keep-config
 
     request_host_or_ip_cert
 
     local svc_bin_path=$(download_n_install_overtls_server_bin "${target_bin_path}")
     echo -e "${OK} ${GreenBG} ${service_name} binary installed at ${svc_bin_path} ${ColorEnd}"
 
-    local cfg_path=$(write_overtls_config_file "${config_file_path}")
+    local cfg_path
+    cfg_path=$(write_overtls_config_file "$config_file_path") || {
+        echo "Failed to securely write $config_file_path" >&2
+        exit 1
+    }
     echo -e "${OK} ${GreenBG} ${service_name} config file written at ${cfg_path} ${ColorEnd}"
 
     if ! [ -f "${svc_bin_path}" ]; then

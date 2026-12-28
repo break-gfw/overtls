@@ -2,6 +2,22 @@
 source /etc/envinit.sh
 source /etc/utils.sh
 
+load_tunnel_path() {
+    if [ -n "${TUNNEL_PATH_FILE:-}" ]; then
+        TUNNEL_PATH=$(cat "$TUNNEL_PATH_FILE") || return 1
+    fi
+    # Validate the entire list before interpolating it into proxy config or JSON.
+    case "${TUNNEL_PATH:-}" in
+        ''|*[!a-zA-Z0-9_/,-]*) return 1 ;;
+    esac
+    printf '%s\n' "$TUNNEL_PATH" | LC_ALL=C grep -Eq '^/[A-Za-z0-9_-]{32,128}/(,/[A-Za-z0-9_-]{32,128}/)*$'
+}
+
+load_tunnel_path || {
+    echo "Set TUNNEL_PATH_FILE or TUNNEL_PATH to a random path as documented." >&2
+    exit 1
+}
+
 checkssl(){
   local file="/cert/$SSL_PUBLIC"
   if [ ! -f "$file" ]; then
@@ -51,6 +67,7 @@ initIndex(){
 }
 
 initConfig(){
+  umask 077
   rm -rf /etc/nginx/conf.d/overtls.conf
   cat > /etc/nginx/conf.d/overtls.conf <<EOF
   server {
@@ -90,7 +107,8 @@ EOF
           path="${path#"${path%%[![:space:]]*}"}"
           path="${path%"${path##*[![:space:]]}"}"
           cat >> /etc/nginx/conf.d/overtls.conf <<EOF
-            location $path {
+            location = $path {
+                access_log off;
                 proxy_redirect off;
                 proxy_pass http://$OVERTLS_HOST:$OVERTLS_PORT;
                 proxy_http_version 1.1;
@@ -124,6 +142,5 @@ EOF
 }
 
 echolog "开始启动-----------------------------"
-echolog "使用的tunnel_path=$TUNNEL_PATH-------"
 checkssl && initIndex && initConfig && nginx && \
 cd /default && chmod +x ./overtls-bin && ./overtls-bin -v $OVERTLS_LOG_LEVEL -r server -c config.json

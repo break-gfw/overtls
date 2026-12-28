@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod daemon_log;
+
 use overtls::{BoxError, CmdOpt, Config, LogLevel, Result, async_main};
 
 fn main() -> Result<(), BoxError> {
@@ -122,17 +125,21 @@ fn main() -> Result<(), BoxError> {
     config.check_correctness(is_server)?;
 
     #[cfg(unix)]
-    if opt.daemonize {
-        let stdout = std::fs::File::create("/tmp/overtls.out")?;
-        let stderr = std::fs::File::create("/tmp/overtls.err")?;
+    let _daemon_logs = if opt.daemonize {
+        let (out_path, stdout) = daemon_log::LogPath::create("out")?;
+        let (err_path, stderr) = daemon_log::LogPath::create("err")?;
         let daemonize = daemonize::Daemonize::new()
             .working_directory("/tmp")
             .umask(0o777)
             .stdout(stdout)
             .stderr(stderr)
             .privileged_action(|| "Executed before drop privileges");
-        let _ = daemonize.start()?;
-    }
+        daemonize.start()?;
+        // Keep both cleanup guards in the daemon until the runtime shuts down.
+        Some((out_path, err_path))
+    } else {
+        None
+    };
 
     #[cfg(target_os = "windows")]
     if opt.daemonize {

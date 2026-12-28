@@ -263,15 +263,22 @@ function download_n_install_overtls_server_bin() {
     echo "${local_bin_path}"
 }
 
-function write_overtls_config_file() {
+function write_overtls_config_file() (
+    umask 077
     local local_cfg_file_path="${1}"
-    local dir_path="$(dirname "${local_cfg_file_path}")"
-    mkdir -p "${dir_path}"
-    rm -rf "${local_cfg_file_path}"
+    local dir_path tmp
+    dir_path=$(dirname "$local_cfg_file_path") || exit 1
+    [[ ! -L "$dir_path" ]] || exit 1
+    install -d -o root -g root -m 0700 "$dir_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$dir_path") == 0:0:700 ]] || exit 1
+
+    # Stage in the destination directory so replacement is atomic.
+    tmp=$(mktemp "$dir_path/.config.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
 
     local identity=$(random_string_gen 4)
 
-    cat > ${local_cfg_file_path} <<EOF
+    cat > "$tmp" <<EOF || exit 1
 {
     "remarks": "${identity}",
     "tunnel_path": "/${reverse_proxy_location}/",
@@ -292,8 +299,11 @@ function write_overtls_config_file() {
 }
 EOF
 
-    echo "${local_cfg_file_path}"
-}
+    chown root:root "$tmp" && chmod 0600 "$tmp" || exit 1
+    mv -fT -- "$tmp" "$local_cfg_file_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$local_cfg_file_path") == 0:0:600 ]] || exit 1
+    echo "$local_cfg_file_path"
+)
 
 function check_install_systemd_svc_params() {
     local role="${1}"
@@ -384,7 +394,9 @@ function do_uninstall_service_action() {
 
     systemctl disable ${service_name}.service
 
-    rm -rf ${config_file_path}
+    if [[ "${1:-}" != keep-config ]]; then
+        rm -f -- "$config_file_path"
+    fi
     rm -rf ${service_stub}
     rm -rf ${target_bin_path}
     rm -rf ${service_dir}/${service_name}.service
@@ -464,21 +476,28 @@ function random_reverse_proxy_site() {
 }
 
 function caddy_web_server_config() {
-    rm -rf ${caddy_conf_file}
+    # The proxy route contains the same credential as the tunnel config.
+    local tmp
+    tmp=$(mktemp "$caddy_conf_file.XXXXXXXX") || exit 1
 
     local selected_site=$(random_reverse_proxy_site)
 
-    cat > ${caddy_conf_file} <<EOF
+    cat > "$tmp" <<EOF || { rm -f "$tmp"; exit 1; }
 ${web_svr_domain}:${web_svr_listen_port} {
     tls s@gmail.com
     encode gzip
-    reverse_proxy /${reverse_proxy_location}/* ${web_svr_reverse_proxy_host}:${web_svr_reverse_proxy_port}
+    @overtls_tunnel path /${reverse_proxy_location}/
+    reverse_proxy @overtls_tunnel ${web_svr_reverse_proxy_host}:${web_svr_reverse_proxy_port}
     reverse_proxy ${selected_site} {
         trusted_proxies 0.0.0.0/0
         header_up Host {upstream_hostport}
     }
 }
 EOF
+    chown root:caddy "$tmp" && chmod 0640 "$tmp" && mv -fT -- "$tmp" "$caddy_conf_file" || {
+        rm -f "$tmp"
+        exit 1
+    }
 
     systemctl stop caddy
     sleep 2
@@ -506,13 +525,17 @@ function install_overtls_remote_server() {
     echo "请输入 站点端口号 (默认值 443) "
     web_svr_listen_port=`input_web_listen_port`
 
-    do_uninstall_service_action
+    do_uninstall_service_action keep-config
 
     install_caddy_in_debian
     caddy_web_server_config
 
     local svc_bin_path=$(download_n_install_overtls_server_bin)
-    local cfg_path=$(write_overtls_config_file "${config_file_path}")
+    local cfg_path
+    cfg_path=$(write_overtls_config_file "$config_file_path") || {
+        echo "Failed to securely write $config_file_path" >&2
+        exit 1
+    }
 
     if [ -f "${svc_bin_path}" ]; then
         create_overtls_systemd_service "server" "${svc_bin_path}" "${cfg_path}"

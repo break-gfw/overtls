@@ -43,10 +43,6 @@ where
     F: FnOnce(SocketAddr) + Send + Sync + 'static,
 {
     log::info!("starting {} {} client...", clap::crate_name!(), crate::cmdopt::version_info());
-    {
-        log::trace!("with following settings:");
-        log::trace!("{}", serde_json::to_string_pretty(config)?);
-    }
 
     _run_client(config, quit, callback).await?;
     Ok(())
