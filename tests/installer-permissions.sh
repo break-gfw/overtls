@@ -27,6 +27,8 @@ for script in install/overtls-install*.sh; do
             ! grep -q 'gpgcheck=0' "$script"
             ! grep -q 'apt-key add' "$script"
             grep -q 'signed-by=/usr/share/keyrings/nginx-overtls-archive-keyring.gpg' "$script"
+            grep -q 'http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)' "$script"
+            grep -q 'apt-get update -y' "$script"
             ;;
     esac
     case "$script" in

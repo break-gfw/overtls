@@ -167,6 +167,10 @@ EOF
     elif [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
         echo -e "${OK} ${GreenBG} Current system is Debian ${VERSION_ID} ${VERSION} ${Font} "
         INSTALL_CMD="apt"
+        sed -i -E '/^[[:space:]]*deb(-src)?[[:space:]]+http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)\//d' /etc/apt/sources.list
+        for source_file in /etc/apt/sources.list.d/*.list; do
+            [ -f "$source_file" ] && sed -i -E '/^[[:space:]]*deb(-src)?[[:space:]]+http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)\//d' "$source_file"
+        done
         apt-get update -y >/dev/null && apt-get install -y gnupg ca-certificates >/dev/null || exit 1
         local nginx_key_tmp nginx_keyring
         nginx_key_tmp=$(mktemp /tmp/overtls-nginx-key.XXXXXX) || exit 1
@@ -187,6 +191,10 @@ EOF
     elif [[ "${ID}" == "ubuntu" && `echo "${VERSION_ID}" | cut -d '.' -f1` -ge 16 ]]; then
         echo -e "${OK} ${GreenBG} Current system is Ubuntu ${VERSION_ID} ${VERSION_CODENAME} ${Font} "
         INSTALL_CMD="apt"
+        sed -i -E '/^[[:space:]]*deb(-src)?[[:space:]]+http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)\//d' /etc/apt/sources.list
+        for source_file in /etc/apt/sources.list.d/*.list; do
+            [ -f "$source_file" ] && sed -i -E '/^[[:space:]]*deb(-src)?[[:space:]]+http:\/\/nginx\.org\/packages\/mainline\/(debian|ubuntu)\//d' "$source_file"
+        done
         apt-get update -y >/dev/null && apt-get install -y gnupg ca-certificates >/dev/null || exit 1
         local nginx_key_tmp nginx_keyring
         nginx_key_tmp=$(mktemp /tmp/overtls-nginx-key.XXXXXX) || exit 1
