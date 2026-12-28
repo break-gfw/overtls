@@ -1,3 +1,8 @@
+mod admission;
+mod destination;
+mod udp_routes;
+use udp_routes::UdpRoutes;
+
 use crate::{
     b64str_to_address,
     config::{Config, TEST_TIMEOUT_SECS},
@@ -12,10 +17,11 @@ use method_name::method_name_unstable;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use socks5_impl::Address;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -98,6 +104,8 @@ pub async fn run_server(config: &Config, exiting_flag: crate::CancellationToken)
         }
     };
 
+    // Reserve capacity before spawning, including during TLS negotiation.
+    let admission = admission::Admission::new(512, 128);
     let session_id = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let session_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _tls_file_watcher = tls_file_watcher;
@@ -119,14 +127,25 @@ pub async fn run_server(config: &Config, exiting_flag: crate::CancellationToken)
                 break;
             }
             ret = listener.accept() => {
-                let (stream, peer_addr) = ret?;
+                let (stream, peer_addr) = match ret {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        log::warn!("{mn} -- accept failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                };
+                let Some(session) = admission.admit(peer_addr.ip()) else {
+                    continue;
+                };
                 let acceptor = tls_acceptor_rx.borrow().clone();
                 let config = config.clone();
                 let traffic_audit = traffic_audit.clone();
 
                 let incoming_task = async move {
+                    let _session = session;
                     if let Some(acceptor) = acceptor {
-                        let stream = acceptor.accept(stream).await?;
+                        let stream = handshake_timeout(acceptor.accept(stream)).await??;
                         handle_incoming(stream, peer_addr, config, traffic_audit).await?;
                     } else {
                         handle_incoming(stream, peer_addr, config, traffic_audit).await?;
@@ -268,21 +287,37 @@ fn server_tls_acceptor(cert_path: &Path, key_path: &Path) -> std::io::Result<Tls
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+async fn handshake_timeout<F: Future>(operation: F) -> std::io::Result<F::Output> {
+    tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut.into())
+}
+
 async fn handle_incoming<S>(mut stream: S, peer: SocketAddr, config: Config, traffic_audit: TrafficAuditPtr) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut buf = BytesMut::with_capacity(2048);
-    let size = stream.read_buf(&mut buf).await?;
+    let size = handshake_timeout(stream.read_buf(&mut buf)).await??;
     if size == 0 {
         return Err(Error::from("empty request"));
     }
 
-    if !check_uri_path(&buf, &config.tunnel_path.extract())? {
-        return forward_traffic_wrapper(stream, &buf, &config).await;
+    let tunnel = check_uri_path(&buf, &config.tunnel_path.extract())?;
+    // Only socket I/O extends the idle deadline, never internal timers.
+    let idle = async_shared_timeout::Timeout::new_tokio(Duration::from_secs(if tunnel { 300 } else { 60 }));
+    let stream = tokio_util::io::InspectReader::new(stream, |_: &[u8]| idle.reset());
+    let stream = tokio_util::io::InspectWriter::new(stream, |_: &[u8]| idle.reset());
+    tokio::select! {
+        _ = idle.wait() => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+        result = async {
+            if tunnel {
+                websocket_traffic_handler(stream, config, peer, &buf, traffic_audit).await
+            } else {
+                forward_traffic_wrapper(stream, &buf, &config).await
+            }
+        } => result,
     }
-
-    websocket_traffic_handler(stream, config, peer, &buf, traffic_audit).await
 }
 
 async fn forward_traffic<StreamFrom, StreamTo>(from: StreamFrom, mut to: StreamTo, data: &[u8]) -> Result<()>
@@ -328,7 +363,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mn = method_name_unstable!();
-    log::debug!("{mn} -- not match path \"{}\", forward traffic directly...", config.tunnel_path);
+    log::debug!("{mn} -- forwarding non-tunnel traffic");
     let forward_addr = config.forward_addr().ok_or("config forward addr not exist")?;
 
     let url = url::Url::parse(&forward_addr)?;
@@ -358,13 +393,11 @@ async fn websocket_traffic_handler<S: AsyncRead + AsyncWrite + Unpin>(
     handshake: &[u8],
     traffic_audit: TrafficAuditPtr,
 ) -> Result<()> {
-    let mut uri_path = "".to_string();
     let mut target_address = None;
     let mut udp_tunnel = false;
     let mut client_id: Option<Uuid> = None;
 
     let mut retrieve_values = |req: &Request| {
-        uri_path = req.uri().path().to_string();
         if let Some(value) = req.headers().get(TARGET_ADDRESS)
             && let Ok(value) = value.to_str()
             && let Ok(address) = b64str_to_address(value, false)
@@ -393,7 +426,7 @@ async fn websocket_traffic_handler<S: AsyncRead + AsyncWrite + Unpin>(
             let res = create_response(&req)?;
             let mut output = vec![];
             server::write_response(&mut output, &res)?;
-            stream.write_buf(&mut &output[..]).await?;
+            handshake_timeout(stream.write_all(&output)).await??;
 
             ws_stream = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
         } else {
@@ -405,7 +438,7 @@ async fn websocket_traffic_handler<S: AsyncRead + AsyncWrite + Unpin>(
             retrieve_values(req);
             Ok(res)
         };
-        ws_stream = accept_hdr_async(stream, check_headers_callback).await?;
+        ws_stream = handshake_timeout(accept_hdr_async(stream, check_headers_callback)).await??;
     }
 
     if let Some(client_id) = &client_id {
@@ -450,10 +483,9 @@ async fn websocket_traffic_handler<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         let stream = if let Some(target_address) = &target_address {
             let time_out = std::time::Duration::from_secs(config.test_timeout_secs.unwrap_or(TEST_TIMEOUT_SECS));
-            let stream = tcp_stream_from_s5_address(target_address, time_out, peer)?;
+            let stream = tcp_stream_from_s5_address(target_address, time_out, peer).await?;
             let successful_addr = stream.peer_addr()?;
-            log::trace!("{peer} -> {successful_addr} {client_id:?} uri path: \"{uri_path}\"");
-            let stream = tokio::net::TcpStream::from_std(stream)?;
+            log::trace!("{peer} -> {successful_addr} {client_id:?}");
             Some(stream)
         } else {
             None
@@ -533,9 +565,8 @@ async fn svr_normal_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                             }
 
                             let time_out = std::time::Duration::from_secs(config.test_timeout_secs.unwrap_or(TEST_TIMEOUT_SECS));
-                            match tcp_stream_from_s5_address(&dst_address, time_out, peer) {
+                            match tcp_stream_from_s5_address(&dst_address, time_out, peer).await {
                                 Ok(stream) => {
-                                    let stream = tokio::net::TcpStream::from_std(stream)?;
                                     dst_addr = Some(stream.peer_addr()?);
                                     outgoing = Some(stream);
                                     log::info!("{mn} -- {peer} -> {dst_addr:?} started new session");
@@ -644,7 +675,7 @@ async fn svr_udp_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     let mut buf = vec![0u8; crate::STREAM_BUFFER_SIZE];
     let mut buf_v6 = vec![0u8; crate::STREAM_BUFFER_SIZE];
 
-    let dst_src_pairs = Arc::new(Mutex::new(HashMap::new()));
+    let mut routes = UdpRoutes::new();
     let mut enable_check = tokio::time::interval(std::time::Duration::from_secs(1));
     let mn = method_name_unstable!();
 
@@ -658,7 +689,8 @@ async fn svr_udp_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                     break;
                 }
             }
-            Some(msg) = ws_stream.next() => {
+            msg = ws_stream.next() => {
+                let Some(msg) = msg else { break };
                 let msg = msg?;
                 if let Some(client_id) = client_id {
                     let len = (msg.len() + WS_MSG_HEADER_LEN) as u64;
@@ -677,7 +709,7 @@ async fn svr_udp_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Message::Binary(data) => {
                         let buf = BytesMut::from(&data[..]);
-                        svr_send_udp_packet_to_dst(buf, &dst_src_pairs, &udp_socket, &udp_socket_v6).await?;
+                        svr_send_udp_packet_to_dst(buf, &mut routes, &udp_socket, &udp_socket_v6).await?;
                     }
                     Message::Text(_) => {
                         log::warn!("{mn} -- [UDP] unexpected text message, ignoring");
@@ -689,11 +721,11 @@ async fn svr_udp_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Ok((len, addr)) = udp_socket.recv_from(&mut buf) => {
                 let pkt = buf[..len].to_vec();
-                svr_udp_write_ws_stream(&pkt, &mut ws_stream, &dst_src_pairs, addr, &traffic_audit, client_id).await?;
+                svr_udp_write_ws_stream(&pkt, &mut ws_stream, &mut routes, addr, &traffic_audit, client_id).await?;
             }
             Ok((len, addr)) = udp_socket_v6.recv_from(&mut buf_v6) => {
                 let pkt = buf_v6[..len].to_vec();
-                svr_udp_write_ws_stream(&pkt, &mut ws_stream, &dst_src_pairs, addr, &traffic_audit, client_id).await?;
+                svr_udp_write_ws_stream(&pkt, &mut ws_stream, &mut routes, addr, &traffic_audit, client_id).await?;
             }
             else => {
                 break;
@@ -705,7 +737,7 @@ async fn svr_udp_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn svr_send_udp_packet_to_dst(
     mut buf: BytesMut,
-    dst_src_pairs: &Arc<Mutex<HashMap<Address, Address>>>,
+    routes: &mut UdpRoutes,
     udp_socket: &UdpSocket,
     udp_socket_v6: &UdpSocket,
 ) -> Result<()> {
@@ -713,31 +745,11 @@ async fn svr_send_udp_packet_to_dst(
     let (dst_addr, src_addr, pkt) = crate::udprelay::decode_udp_packet(&mut buf)?;
     log::trace!("{mn} -- [UDP] {src_addr} -> {dst_addr} length {}", pkt.len());
 
-    dst_src_pairs.lock().await.insert(dst_addr.clone(), src_addr.clone());
-
-    // select the IPv4 destination address first if available, otherwise use the IPv6 address
-    let mut ipv4_addr = None;
-    let mut ipv6_addr = None;
-    for addr in dst_addr.to_socket_addrs()? {
-        match addr {
-            SocketAddr::V4(_) if ipv4_addr.is_none() => {
-                ipv4_addr = Some(addr);
-            }
-            SocketAddr::V6(_) if ipv6_addr.is_none() => {
-                ipv6_addr = Some(addr);
-            }
-            _ => {}
-        }
-    }
-    let info = format!("{src_addr} <> {dst_addr} All addresses failed to select");
-    let mut dst_addr = ipv4_addr.or(ipv6_addr).ok_or(Error::from(info))?;
-
-    if dst_addr.port() == 53 && addr_is_private(&dst_addr) {
-        match dst_addr {
-            SocketAddr::V4(_) => dst_addr = "8.8.8.8:53".parse::<SocketAddr>()?,
-            SocketAddr::V6(_) => dst_addr = "[2001:4860:4860::8888]:53".parse::<SocketAddr>()?,
-        }
-    }
+    // Prefer IPv4, and correlate replies with the actual numeric endpoint.
+    let Some(dst_addr) = destination::resolve(&dst_addr).await?.into_iter().min_by_key(SocketAddr::is_ipv6) else {
+        return Ok(());
+    };
+    routes.record(dst_addr, src_addr, std::time::Instant::now())?;
 
     if dst_addr.is_ipv4() {
         udp_socket.send_to(&pkt, &dst_addr).await?;
@@ -747,37 +759,20 @@ async fn svr_send_udp_packet_to_dst(
     Ok(())
 }
 
-// TODO: use IpAddr::is_global() instead when it's stable
-fn addr_is_private(addr: &SocketAddr) -> bool {
-    fn is_benchmarking(addr: &Ipv4Addr) -> bool {
-        addr.octets()[0] == 198 && (addr.octets()[1] & 0xfe) == 18
-    }
-    fn addr_v4_is_private(addr: &Ipv4Addr) -> bool {
-        is_benchmarking(addr) || addr.is_private() || addr.is_loopback() || addr.is_link_local()
-    }
-    fn addr_v6_is_private(addr: &Ipv6Addr) -> bool {
-        addr.is_loopback() || (addr.segments()[0] & 0xffc0) == 0xfe80 || (addr.segments()[0] & 0xfe00) == 0xfc00
-    }
-    match addr {
-        SocketAddr::V4(addr) => addr_v4_is_private(addr.ip()),
-        SocketAddr::V6(addr) => addr_v6_is_private(addr.ip()),
-    }
-}
-
 async fn svr_udp_write_ws_stream<S: AsyncRead + AsyncWrite + Unpin>(
     pkt: &[u8],
     ws_stream: &mut WebSocketStream<S>,
-    dst_src_pairs: &Arc<Mutex<HashMap<Address, Address>>>,
+    routes: &mut UdpRoutes,
     addr: SocketAddr,
     traffic_audit: &TrafficAuditPtr,
     client_id: &Option<Uuid>,
 ) -> Result<()> {
     let mn = method_name_unstable!();
     let dst_addr = Address::from(addr);
-    let src_addr = dst_src_pairs.lock().await.get(&dst_addr).cloned();
+    let src_addr = routes.source(addr, std::time::Instant::now());
     if let Some(src_addr) = src_addr {
         // Note: here dst_addr and src_addr are swapped
-        let buf = crate::udprelay::build_udp_packet(&src_addr, &dst_addr, pkt);
+        let buf = crate::udprelay::build_udp_packet(src_addr, &dst_addr, pkt);
 
         let msg = Message::binary(buf.to_vec());
 
@@ -792,25 +787,14 @@ async fn svr_udp_write_ws_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn tcp_stream_from_s5_address(s5_addr: &Address, time_out: std::time::Duration, peer: SocketAddr) -> Result<std::net::TcpStream> {
-    let mn = method_name_unstable!();
-    // try to connect to the first available address
-    for dst_addr in s5_addr.to_socket_addrs()? {
-        if addr_is_private(&dst_addr) {
-            log::warn!("{mn} -- {peer} <> {dst_addr} destination address is private, skipping");
-            continue;
-        }
-        match crate::tcp_stream::std_create(dst_addr, Some(time_out)) {
-            Ok(stream) => {
-                stream.set_nonblocking(true)?;
-                return Ok(stream);
-            }
-            Err(ref e) => {
-                log::debug!("{mn} -- {peer} <> {dst_addr} destination address is unreachable: {e}");
-            }
+async fn tcp_stream_from_s5_address(s5_addr: &Address, time_out: std::time::Duration, peer: SocketAddr) -> Result<tokio::net::TcpStream> {
+    let endpoints = destination::resolve(s5_addr).await?;
+    for addr in endpoints {
+        if let Ok(Ok(stream)) = tokio::time::timeout(time_out, crate::tcp_stream::tokio_create(addr)).await {
+            return Ok(stream);
         }
     }
-    Err(Error::from(format!("{mn} -- {peer} <> {s5_addr} All addresses failed to connect")))
+    Err(format!("{peer} <> {s5_addr} No reachable public endpoint").into())
 }
 
 #[cfg(test)]

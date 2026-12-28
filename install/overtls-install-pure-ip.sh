@@ -109,12 +109,30 @@ function check_system() {
         echo -e "${OK} ${GreenBG} Please wait patiently during SElinux settings, do not perform other operations ${Font} "
         setsebool -P httpd_can_network_connect 1
         echo -e "${OK} ${GreenBG} SElinux setup complete ${Font} "
+        local nginx_key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-nginx-overtls"
+        local nginx_key_tmp
+        nginx_key_tmp=$(mktemp /tmp/overtls-nginx-key.XXXXXX) || exit 1
+        # Pin the official key file; review hash changes against Nginx's published fingerprints.
+        if ! wget -qO "$nginx_key_tmp" https://nginx.org/keys/nginx_signing.key ||
+            ! printf '%s  %s\n' "55385da31d198fa6a5012d40ae98ecb272a6c4e8fffffba94719ffd3e87de37a" "$nginx_key_tmp" | sha256sum --check --status; then
+            rm -f -- "$nginx_key_tmp"
+            echo "Nginx signing key verification failed; refusing the CentOS repository." >&2
+            exit 1
+        fi
+        install -o root -g root -m 0644 "$nginx_key_tmp" "$nginx_key_file" || {
+            rm -f -- "$nginx_key_tmp"
+            exit 1
+        }
+        rm -f -- "$nginx_key_tmp"
+        rpm --import "$nginx_key_file" || exit 1
         ## Centos can also be installed by adding epel repositories, no changes are made currently
         cat>/etc/yum.repos.d/nginx.repo<<EOF
 [nginx]
 name=nginx repo
-baseurl=http://nginx.org/packages/mainline/centos/7/\$basearch/
-gpgcheck=0
+baseurl=https://nginx.org/packages/mainline/centos/7/\$basearch/
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-nginx-overtls
+sslverify=true
 enabled=1
 EOF
         echo -e "${OK} ${GreenBG} nginx source installation complete ${Font}"
@@ -123,8 +141,8 @@ EOF
         INSTALL_CMD="apt"
         ## Add nginx apt source
         if [ ! -f nginx_signing.key ]; then
-            echo "deb http://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
-            echo "deb-src http://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
+            echo "deb https://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
+            echo "deb-src https://nginx.org/packages/mainline/debian/ ${VERSION} nginx" >> /etc/apt/sources.list
             wget -nc https://nginx.org/keys/nginx_signing.key
             apt-key add nginx_signing.key
         fi
@@ -133,8 +151,8 @@ EOF
         INSTALL_CMD="apt"
         ## Add nginx apt source
         if [ ! -f nginx_signing.key ]; then
-            echo "deb http://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
-            echo "deb-src http://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
+            echo "deb https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
+            echo "deb-src https://nginx.org/packages/mainline/ubuntu/ ${VERSION_CODENAME} nginx" >> /etc/apt/sources.list
             wget -nc https://nginx.org/keys/nginx_signing.key
             apt-key add nginx_signing.key
         fi
@@ -300,11 +318,18 @@ function download_n_install_overtls_server_bin() {
     echo "${local_bin_path}"
 }
 
-function write_overtls_config_file() {
+function write_overtls_config_file() (
+    umask 077
     local local_cfg_file_path="${1}"
-    local dir_path="$(dirname "${local_cfg_file_path}")"
-    mkdir -p "${dir_path}"
-    rm -rf "${local_cfg_file_path}"
+    local dir_path tmp
+    dir_path=$(dirname "$local_cfg_file_path") || exit 1
+    [[ ! -L "$dir_path" ]] || exit 1
+    install -d -o root -g root -m 0700 "$dir_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$dir_path") == 0:0:700 ]] || exit 1
+
+    # Stage in the destination directory so replacement is atomic.
+    tmp=$(mktemp "$dir_path/.config.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
 
     local hostname=$(echo $HOSTNAME)
     local short_hostname=${hostname:0:8}
@@ -312,7 +337,7 @@ function write_overtls_config_file() {
     local pure_ip_cert_file="${letsencrypt_cert_file}"
     local pure_ip_key_file="${letsencrypt_key_file}"
 
-    cat > ${local_cfg_file_path} <<EOF
+    cat > "$tmp" <<EOF || exit 1
 {
     "remarks": "${short_hostname}-${identity}",
     "tunnel_path": "/${reverse_proxy_location}/",
@@ -335,8 +360,11 @@ function write_overtls_config_file() {
 }
 EOF
 
-    echo "${local_cfg_file_path}"
-}
+    chown root:root "$tmp" && chmod 0600 "$tmp" || exit 1
+    mv -fT -- "$tmp" "$local_cfg_file_path" || exit 1
+    [[ $(stat -c '%u:%g:%a' "$local_cfg_file_path") == 0:0:600 ]] || exit 1
+    echo "$local_cfg_file_path"
+)
 
 function check_install_systemd_svc_params() {
     local role="${1}"
@@ -435,7 +463,9 @@ function do_uninstall_service_action() {
 
     systemctl disable ${service_name}.service
 
-    rm -rf ${config_file_path}
+    if [[ "${1:-}" != keep-config ]]; then
+        rm -f -- "$config_file_path"
+    fi
     rm -rf ${service_stub}
     rm -rf ${target_bin_path}
     rm -rf ${service_dir}/${service_name}.service
@@ -515,7 +545,7 @@ function install_overtls_remote_server() {
         exit 1
     fi
 
-    do_uninstall_service_action
+    do_uninstall_service_action keep-config
 
     nginx_install
     nginx_web_server_config_begin
@@ -523,7 +553,11 @@ function install_overtls_remote_server() {
     request_pure_ip_cert
 
     local svc_bin_path=$(download_n_install_overtls_server_bin)
-    local cfg_path=$(write_overtls_config_file "${config_file_path}")
+    local cfg_path
+    cfg_path=$(write_overtls_config_file "$config_file_path") || {
+        echo "Failed to securely write $config_file_path" >&2
+        exit 1
+    }
 
     if [ -f "${svc_bin_path}" ]; then
         create_overtls_systemd_service "server" "${svc_bin_path}" "${cfg_path}"

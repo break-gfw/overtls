@@ -1,8 +1,8 @@
 FROM alpine:3.17
 
 
-ENV TUNNEL_PATH=/secret-tunnel-path/ \
-    OVERTLS_LOG_LEVEL=debug \
+ENV S6_BEHAVIOUR_IF_STAGE2_FAILS=2 \
+    OVERTLS_LOG_LEVEL=info \
     HTTPS_PORT=443 \
     OVERTLS_HOST=127.0.0.1 \
     OVERTLS_PORT=10000 \

@@ -1,5 +1,22 @@
 #!/command/with-contenv sh
-function initCaddyfile() {
+load_tunnel_path() {
+    if [ -n "${TUNNEL_PATH_FILE:-}" ]; then
+        TUNNEL_PATH=$(cat "$TUNNEL_PATH_FILE") || return 1
+    fi
+    # Validate the entire list before interpolating it into proxy config or JSON.
+    case "${TUNNEL_PATH:-}" in
+        ''|*[!a-zA-Z0-9_/,-]*) return 1 ;;
+    esac
+    printf '%s\n' "$TUNNEL_PATH" | LC_ALL=C grep -Eq '^/[A-Za-z0-9_-]{32,128}/(,/[A-Za-z0-9_-]{32,128}/)*$'
+}
+
+load_tunnel_path || {
+    echo "Set TUNNEL_PATH_FILE or TUNNEL_PATH to a random path as documented." >&2
+    exit 1
+}
+
+umask 077
+initCaddyfile() {
     rm -rf /etc/caddy/Caddyfile
     cat > /etc/caddy/Caddyfile <<EOF
     ${DOMAIN_NAME}:${HTTPS_PORT} {
@@ -60,7 +77,7 @@ gettunnelpath(){
     echo $NEW_TUNNEL_PATH
 }
 
-function initOvertlsConfig() {
+initOvertlsConfig() {
     local identity=$(random_string_gen 4)
     rm -rf ${BASE_PATH}/overtls/config.json
     cat > ${BASE_PATH}/overtls/config.json <<EOF
@@ -81,5 +98,4 @@ if [ -z "${DOMAIN_NAME}" ] || [ -z "${TUNNEL_PATH}" ]; then
     echo "Error: DOMAIN_NAME or TUNNEL_PATH is not set or empty. Exiting."
     exit 1
 fi
-initCaddyfile
-initOvertlsConfig
+initCaddyfile && initOvertlsConfig
